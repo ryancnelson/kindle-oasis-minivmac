@@ -208,6 +208,7 @@ LOCALPROC WriteDbgAtom(char *s, Atom x)
 /* --- information about the environment --- */
 
 LOCALVAR Atom MyXA_DeleteW = (Atom)0;
+LOCALVAR Atom MyXA_WarioMouseState = (Atom)0;
 #if EnableDragDrop
 LOCALVAR Atom MyXA_UriList = (Atom)0;
 LOCALVAR Atom MyXA_DndAware = (Atom)0;
@@ -233,6 +234,8 @@ LOCALVAR Atom MyXA_MinivMac_Clip = (Atom)0;
 LOCALPROC LoadMyXA(void)
 {
 	MyXA_DeleteW = XInternAtom(x_display, "WM_DELETE_WINDOW", False);
+	MyXA_WarioMouseState = XInternAtom(x_display,
+		"_WARIO_MOUSE_STATE", False);
 #if EnableDragDrop
 	MyXA_UriList = XInternAtom (x_display, "text/uri-list", False);
 	MyXA_DndAware = XInternAtom (x_display, "XdndAware", False);
@@ -1110,6 +1113,17 @@ LOCALFUNC tMacErr ActvCodeFileSave(ui3p p)
 /* --- video out --- */
 
 LOCALVAR Window my_main_wind = 0;
+
+LOCALPROC PublishWarioMouseState(blnr down)
+{
+	unsigned long value = down ? 1UL : 0UL;
+	if (my_main_wind != (Window)0 && MyXA_WarioMouseState != (Atom)0) {
+		XChangeProperty(x_display, my_main_wind, MyXA_WarioMouseState,
+			XA_CARDINAL, 32, PropModeReplace,
+			(unsigned char *)&value, 1);
+		XFlush(x_display);
+	}
+}
 LOCALVAR GC my_gc = NULL;
 /* Kindle's e-ink X server exposes an 8-bit StaticGray visual, not the
    1-bit mono or 24-bit color visuals this code was written against.
@@ -3075,6 +3089,7 @@ LOCALPROC HandleTheEvent(XEvent *theEvent)
 				 * is gated. */
 				if (theEvent->xany.send_event) {
 					MyMouseButtonSet(trueblnr);
+					PublishWarioMouseState(trueblnr);
 				}
 			}
 			break;
@@ -3088,6 +3103,7 @@ LOCALPROC HandleTheEvent(XEvent *theEvent)
 					theEvent->xbutton.x, theEvent->xbutton.y);
 				if (theEvent->xany.send_event) {
 					MyMouseButtonSet(falseblnr);
+					PublishWarioMouseState(falseblnr);
 				}
 			}
 			break;
@@ -3690,6 +3706,7 @@ LOCALFUNC blnr CreateMainWindow(void)
 
 		XStoreName(x_display, my_main_wind, win_name);
 		XSetIconName(x_display, my_main_wind, win_name);
+		PublishWarioMouseState(falseblnr);
 
 		{
 			XClassHint *hints = XAllocClassHint();

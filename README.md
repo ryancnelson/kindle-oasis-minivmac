@@ -267,8 +267,69 @@ than left in as defensive dead code.
 
 - Companion window appears on top and focused on launch (screenshot).
 - Mode toggle switches between keyboard and trackpad panels (screenshot).
-- Trackpad drag-select and clicks now genuinely work end to end -- see
+- Trackpad pointer motion, explicit drag controls, and clicks work end to end -- see
   "Trackpad actually did nothing" below for the real bug and fix.
+
+### Scribe port and mouse-input contract (2026-08-23)
+
+The Scribe port uses a 3x mini vMac framebuffer (1536x1026) in an
+1860x1026 X window, with a 1454-pixel-high companion window filling the
+rest of the 1860x2480 display. `wario-companion/launch-wario-scribe.sh`
+starts that layout, attaches the System 6, MacPaint, and MacWrite disks,
+and disables the Kindle screen saver while the session is running.
+
+The two touch surfaces deliberately have different jobs:
+
+| Surface/action | Pen mode ON | Pen mode OFF |
+| --- | --- | --- |
+| Sweep on companion trackpad | Move with mouse button UP | Move with mouse button UP |
+| Stationary tap on trackpad | Normal click | Normal click |
+| Touch/drag directly on Mac screen | Button DOWN for the contact lifetime; draw/drag directly | Move/nudge only; do not press |
+| `mouse down` -> trackpad sweep -> `mouse up` | Explicit controlled drag | Explicit controlled drag |
+
+In particular, crossing the trackpad's movement threshold must **not**
+implicitly press the mouse button. The threshold only distinguishes a
+stationary tap (which clicks) from a sweep (which only moves). This is
+what makes it possible to position the pointer while it is UP. For a
+deliberate drag without direct pen input, press the companion's
+`mouse down` button, move on the trackpad, then press `mouse up`.
+
+The companion displays both sides of the state as
+`helper: UP|DOWN | vMac: UP|DOWN`. mini vMac publishes the button state
+it actually consumed through the `_WARIO_MOUSE_STATE` X property; the
+companion polls that property. A mismatch is therefore visible instead
+of being inferred from cursor movement or a partially refreshed e-ink
+screen.
+
+The Scribe digitizer is multitouch and reports contact lifetimes with
+`ABS_MT_SLOT` and `ABS_MT_TRACKING_ID`, unlike the Oasis's simpler
+`BTN_TOUCH` stream. `touch-slots.h` selects one primary contact, ignores
+secondary-slot churn, and refuses to promote a secondary contact until
+all contacts are up. This prevents an overlapping slot from leaving the
+emulated mouse stuck DOWN after the primary finger lifts.
+
+Focused regression tests (run the trackpad test on the host and the
+Linux-input slot test in the Scribe Alpine chroot):
+
+```sh
+cc -Wall -Wextra -Werror -std=c99 \
+  wario-companion/test-trackpad-gesture.c -o /tmp/test-trackpad-gesture
+/tmp/test-trackpad-gesture
+
+cc -Wall -Wextra -Werror -std=c99 \
+  wario-companion/test-touch-slots.c -o /tmp/test-touch-slots
+/tmp/test-touch-slots
+```
+
+The native ARM companion is cross-built on minnie with the repository's
+compiler and GTK sysroot wrappers:
+
+```sh
+cd wario-companion
+../cross-bin/gcc -O2 companion.c -o wario-companion-scribe \
+  $(../cross-bin/pkg-config --cflags gtk+-2.0 x11) \
+  $(../cross-bin/pkg-config --libs gtk+-2.0 x11)
+```
 
 ### Trackpad actually did nothing -- mini vMac pausing itself, not a delivery bug (2026-08-22)
 

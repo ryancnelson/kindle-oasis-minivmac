@@ -12,3 +12,5 @@ hello-c/hello
 minivmac-src/Makefile
 kindle-touch/touch
 wario-companion/companion
+wario-companion/wario-companion-scribe*
+minivmac-src/minivmac-scribe

@@ -67,6 +67,7 @@
 
 #include <gtk/gtk.h>
 #include <X11/Xlib.h>
+#include <X11/Xatom.h>
 #include <X11/keysym.h>
 #include <linux/input.h>
 #include <fcntl.h>
@@ -74,6 +75,8 @@
 #include <errno.h>
 #include <string.h>
 #include <stdio.h>
+#include "touch-slots.h"
+#include "trackpad-gesture.h"
 
 /* mini vMac's window title always contains this (see OSGLUXWN.c's
  * win_name literal); matched as a substring so we don't depend on the
@@ -100,13 +103,27 @@ static int pending_tap_x, pending_tap_y; /* cursor position AT THE TIME
                                              wherever virt_x/virt_y have
                                              since drifted to (see
                                              on_pad_button_release) */
-static gboolean drag_committed = FALSE; /* this touch already crossed
-                                            TAP_MAX_MOVE_PX while still
-                                            held, so it's a real click-
-                                            and-drag (button down since
-                                            the moment it committed),
-                                            not a plain cursor move */
 static GtkWidget *companion_window; /* set in main(), used by touch indicator */
+static GtkWidget *mouse_state_label;
+static gboolean mouse_button_down = FALSE;
+static unsigned long mouse_edge_sequence = 0;
+static gboolean vmac_mouse_state_known = FALSE;
+static gboolean vmac_mouse_button_down = FALSE;
+
+static void update_mouse_state_label(void)
+{
+	char text[80];
+	if (mouse_state_label == NULL) return;
+	if (vmac_mouse_state_known) {
+		snprintf(text, sizeof(text), "helper: %s | vMac: %s",
+			mouse_button_down ? "DOWN" : "UP",
+			vmac_mouse_button_down ? "DOWN" : "UP");
+	} else {
+		snprintf(text, sizeof(text), "helper: %s | vMac: ?",
+			mouse_button_down ? "DOWN" : "UP");
+	}
+	gtk_label_set_text(GTK_LABEL(mouse_state_label), text);
+}
 static gboolean pen_mode_active = TRUE; /* TRUE: real touches on mini
                                             vMac's own screen behave as
                                             they always have -- button
@@ -313,6 +330,43 @@ static void send_button_at(gboolean press, int x, int y) {
 	ev.xbutton.state = press ? 0 : Button1Mask;
 	XSendEvent(xdpy, target, False, NoEventMask, &ev);
 	XFlush(xdpy);
+	mouse_button_down = press;
+	++mouse_edge_sequence;
+	if (mouse_state_label != NULL) {
+		update_mouse_state_label();
+	}
+	fprintf(stderr, "WARIO_MOUSE edge=%lu state=%s x=%d y=%d\n",
+		mouse_edge_sequence, press ? "DOWN" : "UP", x, y);
+	fflush(stderr);
+}
+
+static gboolean poll_vmac_mouse_state(gpointer data)
+{
+	(void)data;
+	Window target = minivmac();
+	if (target == None) {
+		vmac_mouse_state_known = FALSE;
+		update_mouse_state_label();
+		return TRUE;
+	}
+	Atom atom = XInternAtom(xdpy, "_WARIO_MOUSE_STATE", False);
+	Atom actual_type = None;
+	int actual_format = 0;
+	unsigned long nitems = 0, bytes_after = 0;
+	unsigned char *value = NULL;
+	int status = XGetWindowProperty(xdpy, target, atom, 0, 1, False,
+		XA_CARDINAL, &actual_type, &actual_format, &nitems,
+		&bytes_after, &value);
+	if (status == Success && actual_type == XA_CARDINAL &&
+		actual_format == 32 && nitems == 1 && value != NULL) {
+		vmac_mouse_button_down = (*(unsigned long *)value != 0);
+		vmac_mouse_state_known = TRUE;
+	} else {
+		vmac_mouse_state_known = FALSE;
+	}
+	if (value != NULL) XFree(value);
+	update_mouse_state_label();
+	return TRUE;
 }
 
 static void send_button(gboolean press) {
@@ -331,6 +385,7 @@ static void send_motion(void) {
 	ev.xmotion.subwindow = None;
 	ev.xmotion.time = CurrentTime;
 	ev.xmotion.x = virt_x; ev.xmotion.y = virt_y;
+	ev.xmotion.state = mouse_button_down ? Button1Mask : 0;
 	ev.xmotion.same_screen = True;
 	ev.xmotion.is_hint = 0;
 	XSendEvent(xdpy, target, False, NoEventMask, &ev);
@@ -428,6 +483,9 @@ static gboolean touch_down_pending = FALSE; /* BTN_TOUCH=1 seen, but not
                                                 strokes -- Ryan's "two
                                                 circles joined by a
                                                 straight line" bug). */
+static struct wario_touch_slots touch_slots;
+static int touch_slot_x[WARIO_MAX_TOUCH_SLOTS];
+static int touch_slot_y[WARIO_MAX_TOUCH_SLOTS];
 
 static gboolean on_touch_evdev_event(GIOChannel *source, GIOCondition condition,
 	gpointer data)
@@ -437,21 +495,33 @@ static gboolean on_touch_evdev_event(GIOChannel *source, GIOCondition condition,
 	ssize_t n;
 	while ((n = read(touch_evdev_fd, &ev, sizeof(ev))) == (ssize_t)sizeof(ev)) {
 		if (ev.type == EV_ABS && ev.code == ABS_MT_POSITION_X) {
+			touch_slot_x[touch_slots.current_slot] = ev.value;
 			touch_cur_x = ev.value;
 		} else if (ev.type == EV_ABS && ev.code == ABS_MT_POSITION_Y) {
+			touch_slot_y[touch_slots.current_slot] = ev.value;
 			touch_cur_y = ev.value;
-		} else if (ev.type == EV_KEY && ev.code == BTN_TOUCH) {
-			if (ev.value == 1) {
+		} else {
+			enum wario_contact_action action =
+				wario_touch_slots_event(&touch_slots, &ev);
+			if (action == WARIO_CONTACT_DOWN) {
+				fprintf(stderr, "WARIO_CONTACT source=%s state=DOWN value=%d\n",
+					ev.type == EV_KEY ? "BTN_TOUCH" : "TRACKING_ID", ev.value);
 				touch_down_pending = TRUE;
-			} else if (ev.value == 0) {
+			} else if (action == WARIO_CONTACT_UP) {
+				fprintf(stderr, "WARIO_CONTACT source=%s state=UP value=%d\n",
+					ev.type == EV_KEY ? "BTN_TOUCH" : "TRACKING_ID", ev.value);
 				touch_down_pending = FALSE;
 				if (touch_press_sent) {
 					send_button_at(FALSE, touch_cur_x, touch_cur_y);
 					touch_press_sent = FALSE;
 				}
-			}
-		} else if (ev.type == EV_SYN && ev.code == SYN_REPORT) {
-			if (touch_down_pending) {
+			} else if (ev.type == EV_SYN && ev.code == SYN_REPORT &&
+				touch_down_pending) {
+				int slot = touch_slots.primary_slot;
+				if (slot >= 0 && slot < WARIO_MAX_TOUCH_SLOTS) {
+					touch_cur_x = touch_slot_x[slot];
+					touch_cur_y = touch_slot_y[slot];
+				}
 				Window target = minivmac();
 				if (pen_mode_active && target != None &&
 					touch_cur_x >= 0 && touch_cur_y >= 0 &&
@@ -471,6 +541,7 @@ static gboolean on_touch_evdev_event(GIOChannel *source, GIOCondition condition,
  * after the GTK main loop is set up. Non-fatal if it fails -- pen mode
  * just won't do anything extra, same as before this feature existed. */
 static void pen_mode_engine_start(void) {
+	wario_touch_slots_init(&touch_slots);
 	touch_evdev_fd = open(TOUCH_EVENT_DEV, O_RDONLY | O_NONBLOCK);
 	if (touch_evdev_fd < 0) {
 		fprintf(stderr,
@@ -597,21 +668,18 @@ static gboolean on_pad_button_press(GtkWidget *w, GdkEventButton *ev, gpointer d
 	trackpad_last_x = ev->x;
 	trackpad_last_y = ev->y;
 	tap_move_accum = 0.0;
-	drag_committed = FALSE;
 	return TRUE;
 }
 
 static gboolean on_pad_button_release(GtkWidget *w, GdkEventButton *ev, gpointer d) {
 	(void)w; (void)ev; (void)d;
 	trackpad_dragging = FALSE;
-	if (drag_committed) {
-		/* This touch crossed the movement threshold while still held,
-		 * so it's a real click-and-drag (see on_pad_motion) -- release
-		 * the button we've been holding since it committed. */
-		send_button(FALSE);
+	if (!wario_trackpad_is_tap(tap_move_accum, TAP_MAX_MOVE_PX)) {
+		/* Motion is hover-only. Do not alter the button state here:
+		 * explicit mouse-down/mouse-up controls own drag state. */
 		return TRUE;
 	}
-	/* Never crossed the threshold: a plain tap. */
+	/* Stayed within the threshold: a plain tap. */
 	if (pending_tap_click_timer != 0) {
 		/* a first tap is already waiting to resolve -- this is its
 		 * second tap, so upgrade to a real double-click instead of
@@ -650,16 +718,6 @@ static gboolean on_pad_motion(GtkWidget *w, GdkEventMotion *ev, gpointer d) {
 	if (virt_x >= minivmac_w) virt_x = minivmac_w - 1;
 	if (virt_y >= minivmac_h) virt_y = minivmac_h - 1;
 
-	if (!drag_committed && tap_move_accum > TAP_MAX_MOVE_PX) {
-		/* Real movement while still held -- this is a tap-and-drag,
-		 * not a plain cursor reposition. Press down now, at the
-		 * current (post-motion) position; the button stays down
-		 * through every subsequent motion event until release, so
-		 * e.g. MacPaint draws a continuous line following the drag
-		 * instead of just moving the cursor with the pen up. */
-		drag_committed = TRUE;
-		send_button(TRUE);
-	}
 	send_motion();
 	return TRUE;
 }
@@ -738,15 +796,22 @@ static void on_switch_to_keyboard(GtkWidget *w, gpointer d) {
 
 static void show_keyboard_mode_bar(void) {
 	clear_container(mode_bar);
+	mouse_state_label = NULL;
+	GtkWidget *hbox = gtk_hbox_new(TRUE, 2);
 	GtkWidget *btn = gtk_button_new_with_label("switch to TRACKPAD");
 	gtk_widget_set_size_request(btn, -1, 80);
 	g_signal_connect(btn, "clicked", G_CALLBACK(on_switch_to_trackpad), NULL);
-	gtk_container_add(GTK_CONTAINER(mode_bar), btn);
+	gtk_box_pack_start(GTK_BOX(hbox), btn, TRUE, TRUE, 0);
+	mouse_state_label = gtk_label_new("");
+	update_mouse_state_label();
+	gtk_box_pack_start(GTK_BOX(hbox), mouse_state_label, TRUE, TRUE, 0);
+	gtk_container_add(GTK_CONTAINER(mode_bar), hbox);
 	gtk_widget_show_all(mode_bar);
 }
 
 static void show_trackpad_mode_bar(void) {
 	clear_container(mode_bar);
+	mouse_state_label = NULL;
 	GtkWidget *hbox = gtk_hbox_new(TRUE, 2);
 
 	GtkWidget *kbd_btn = gtk_button_new_with_label("switch to KBD");
@@ -759,6 +824,10 @@ static void show_trackpad_mode_bar(void) {
 	gtk_widget_set_size_request(pen_btn, -1, 80);
 	g_signal_connect(pen_btn, "clicked", G_CALLBACK(on_toggle_pen_mode), NULL);
 	gtk_box_pack_start(GTK_BOX(hbox), pen_btn, TRUE, TRUE, 0);
+
+	mouse_state_label = gtk_label_new("");
+	update_mouse_state_label();
+	gtk_box_pack_start(GTK_BOX(hbox), mouse_state_label, TRUE, TRUE, 0);
 
 	gtk_container_add(GTK_CONTAINER(mode_bar), hbox);
 	gtk_widget_show_all(mode_bar);
@@ -793,7 +862,20 @@ int main(int argc, char **argv) {
 			"L:KB_N:keyboard_ID:net.gryphel.wariocompanion_M:false_PC:N_RC:true_O:U";
 	}
 	gtk_window_set_title(GTK_WINDOW(window), window_title);
-	gtk_window_set_default_size(GTK_WINDOW(window), 1072, 760);
+	int companion_height = 760;
+	const char *height_env = getenv("WARIO_COMPANION_HEIGHT");
+	if (height_env != NULL && height_env[0] != '\0') {
+		char *end = NULL;
+		long requested = strtol(height_env, &end, 10);
+		if (end != height_env && *end == '\0' && requested > 0 &&
+			requested <= 4096) {
+			companion_height = (int)requested;
+		} else {
+			fprintf(stderr, "wario-companion: invalid WARIO_COMPANION_HEIGHT=%s\n",
+				height_env);
+		}
+	}
+	gtk_window_set_default_size(GTK_WINDOW(window), 1072, companion_height);
 
 	GtkWidget *vbox = gtk_vbox_new(FALSE, 4);
 	gtk_container_add(GTK_CONTAINER(window), vbox);
@@ -817,6 +899,7 @@ int main(int argc, char **argv) {
 	 * touch_indicator_show() draws directly onto it. */
 	gdk_event_handler_set(global_event_snoop, NULL, NULL);
 	pen_mode_engine_start();
+	g_timeout_add(100, poll_vmac_mouse_state, NULL);
 	gtk_main();
 	return 0;
 }
